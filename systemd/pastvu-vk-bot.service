@@ -1,0 +1,19 @@
+[Unit]
+Description=PastVu VK Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ezovskikh_a
+WorkingDirectory=/home/ezovskikh_a/apps/pastvu-bot
+EnvironmentFile=/home/ezovskikh_a/apps/pastvu-bot/.env
+ExecStart=/home/ezovskikh_a/apps/pastvu-bot/venv/bin/python /home/ezovskikh_a/apps/pastvu-bot/pastvu_vk_bot.py
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pastvu-vk-bot
+
+[Install]
+WantedBy=multi-user.target
