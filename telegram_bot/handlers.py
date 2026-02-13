@@ -1,6 +1,11 @@
 """Обработчики команд и callback-запросов Telegram."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+
 import aiohttp
 from telegram import (
     InlineKeyboardButton,
@@ -10,8 +15,7 @@ from telegram import (
 )
 from telegram.ext import ContextTypes, ConversationHandler
 
-from telegram_bot.config import ASK_COORDS, ASK_RADIUS, ASK_YEARS
-
+from core.ai import generate_batch_summary, is_available, parse_search_intent
 from core.api import pastvu_nearest
 from core.config import (
     BATCH_SIZE,
@@ -19,8 +23,11 @@ from core.config import (
     MAX_RADIUS,
     PASTVU_BASE_IMAGE,
     PASTVU_PAGE,
+    POPULAR_PLACES,
+    RATE_LIMIT_MSG,
     logger,
 )
+from core.geocoder import geocode
 from core.models import SearchQuery
 from core.rate_limit import check_rate_limit, safe_int, sanitize_text
 from core.utils import (
@@ -34,8 +41,7 @@ from core.utils import (
     short,
     suggest_radii,
 )
-
-RATE_LIMIT_MSG = "Слишком много запросов. Подождите минуту и попробуйте снова."
+from telegram_bot.config import ASK_COORDS, ASK_RADIUS, ASK_YEARS
 
 
 def _uid(update: Update) -> int:
@@ -44,25 +50,243 @@ def _uid(update: Update) -> int:
     return user.id if user else 0
 
 
+# ─── Главное меню (inline-клавиатура) ─────────────────────────────────────────
+
+
+def _main_menu_keyboard() -> InlineKeyboardMarkup:
+    """Inline-клавиатура главного меню."""
+    ai_on = is_available()
+    buttons = [
+        [InlineKeyboardButton("🔍 Новый поиск", callback_data="menu:search")],
+    ]
+    if ai_on:
+        buttons.append(
+            [InlineKeyboardButton("💬 Поиск по названию", callback_data="menu:texthint")]
+        )
+    buttons.append(
+        [InlineKeyboardButton("📍 Популярные места", callback_data="menu:popular")]
+    )
+    buttons.append(
+        [
+            InlineKeyboardButton("❓ Помощь", callback_data="menu:help"),
+            InlineKeyboardButton("ℹ️ О боте", callback_data="menu:about"),
+        ]
+    )
+    return InlineKeyboardMarkup(buttons)
+
+
 # ─── /start ──────────────────────────────────────────────────────────────────
+
+_WELCOME = (
+    "🏛 <b>PastVu Bot</b> — машина времени в твоём телефоне\n"
+    "\n"
+    "Найди, как выглядело любое место десятки и сотни лет назад.\n"
+    "Я ищу исторические фотографии на <a href=\"https://pastvu.com\">PastVu</a> "
+    "и показываю их прямо в чате.\n"
+    "\n"
+    "👇 <b>Выбери действие:</b>"
+)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Справка по боту."""
-    text = (
-        "Привет! Я нахожу исторические фото с PastVu вокруг заданной точки.\n\n"
-        "Как пользоваться:\n"
-        "• /search <lat> <lon> [radius_м] [годы]\n"
-        f"    /search 55.05944 82.91250  (радиус {DEFAULT_RADIUS} м)\n"
-        "    /search 55.05944 82.91250 1000\n"
-        "    /search 55.05944 82.91250 1000 1950-1980\n"
-        f"• Просто пришли геопозицию (пин) — сразу ищу в радиусе {DEFAULT_RADIUS} м.\n"
-        f"• Просто пришли координаты (55.05942 82.912506) — сразу ищу в радиусе {DEFAULT_RADIUS} м.\n"
-        "• /search — пошаговый режим (с выбором радиуса и годов).\n"
-        "• /stop — остановить текущий поиск.\n"
-        "\nЕсли ничего не нашлось — предложу увеличить радиус."
+    """Приветствие с главным меню."""
+    await update.message.reply_text(
+        _WELCOME,
+        reply_markup=_main_menu_keyboard(),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
     )
-    await update.message.reply_text(text)
+
+
+# ─── /help ───────────────────────────────────────────────────────────────────
+
+_HELP = (
+    "📖 <b>Как пользоваться</b>\n"
+    "\n"
+    "<b>Способ 1 — Команда:</b>\n"
+    "<code>/search 55.05944 82.91250</code>\n"
+    "<code>/search 55.05944 82.91250 1000</code>\n"
+    "<code>/search 55.05944 82.91250 1000 1950-1980</code>\n"
+    "\n"
+    "<b>Способ 2 — Координаты текстом:</b>\n"
+    "Просто отправь <code>55.05944 82.91250</code>\n"
+    "\n"
+    "<b>Способ 3 — Геопозиция:</b>\n"
+    f"Прикрепи 📍 геопозицию — найду фото в радиусе {DEFAULT_RADIUS} м\n"
+    "\n"
+    "<b>Способ 4 — Название места (AI):</b>\n"
+    "Напиши, например:\n"
+    "  <i>Красная площадь 1950-1960</i>\n"
+    "  <i>Невский проспект, Петербург</i>\n"
+    "\n"
+    "<b>Навигация:</b>\n"
+    "  ➡️ Далее / ⬅️ Назад — листай страницы\n"
+    "  🔍 Увеличить радиус — если мало результатов\n"
+    "\n"
+    "<b>Команды:</b>\n"
+    "  /search — пошаговый поиск\n"
+    "  /stop — остановить текущий поиск\n"
+    "  /help — эта справка\n"
+    "  /start — главное меню"
+)
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Подробная справка по боту."""
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="menu:main")],
+    ])
+    await update.message.reply_text(
+        _HELP,
+        reply_markup=keyboard,
+        parse_mode="HTML",
+    )
+
+
+# ─── Callback: главное меню ──────────────────────────────────────────────────
+
+
+async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Обработчик кнопок главного меню."""
+    cq = update.callback_query
+    await cq.answer()
+    action = cq.data.split(":")[1] if ":" in cq.data else ""
+
+    if action == "main":
+        await cq.message.edit_text(
+            _WELCOME,
+            reply_markup=_main_menu_keyboard(),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+    elif action == "search":
+        await cq.message.reply_text(
+            "📌 <b>Отправь координаты или место:</b>\n"
+            "\n"
+            "• Координаты: <code>55.05944 82.91250</code>\n"
+            "• Название: <i>Красная площадь Москва</i>\n"
+            "• Геопозицию 📍 — кнопка «скрепка» → Геопозиция\n"
+            "\n"
+            "Или используй команду:\n"
+            "<code>/search 55.05944 82.91250 1000 1950-1980</code>",
+            parse_mode="HTML",
+        )
+
+    elif action == "texthint":
+        await cq.message.reply_text(
+            "💬 <b>Поиск по названию</b>\n"
+            "\n"
+            "Просто напиши мне название места — я распознаю его и найду "
+            "исторические фотографии.\n"
+            "\n"
+            "<b>Примеры:</b>\n"
+            "  <i>Красная площадь Москва 1950-1960</i>\n"
+            "  <i>Невский проспект</i>\n"
+            "  <i>Стадион Динамо Новосибирск</i>\n"
+            "  <i>Эйфелева башня 1900</i>\n"
+            "\n"
+            "Можно указать годы — я отфильтрую по периоду.",
+            parse_mode="HTML",
+        )
+
+    elif action == "popular":
+        buttons = [
+            [InlineKeyboardButton(
+                p["label"],
+                callback_data=f"place:{i}",
+            )]
+            for i, p in enumerate(POPULAR_PLACES)
+        ]
+        buttons.append(
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="menu:main")]
+        )
+        await cq.message.edit_text(
+            "📍 <b>Популярные места</b>\n"
+            "\n"
+            "Выбери место — я покажу исторические фотографии:",
+            reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode="HTML",
+        )
+
+    elif action == "help":
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="menu:main")],
+        ])
+        await cq.message.edit_text(
+            _HELP,
+            reply_markup=keyboard,
+            parse_mode="HTML",
+        )
+
+    elif action == "about":
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="menu:main")],
+            [InlineKeyboardButton(
+                "🌐 PastVu.com",
+                url="https://pastvu.com",
+            )],
+        ])
+        ai_status = "✅ включён" if is_available() else "⛔ выключен"
+        await cq.message.edit_text(
+            "ℹ️ <b>О боте</b>\n"
+            "\n"
+            "Бот ищет исторические фотографии на "
+            "<a href=\"https://pastvu.com\">PastVu</a> — "
+            "крупнейшем архиве ретро-снимков городов мира.\n"
+            "\n"
+            f"📷 Размер страницы: {BATCH_SIZE} фото\n"
+            f"📏 Радиус по умолчанию: {DEFAULT_RADIUS} м\n"
+            f"🤖 AI-функции: {ai_status}\n"
+            "\n"
+            "Автор: @pastvu_finder_bot",
+            reply_markup=keyboard,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
+# ─── Callback: популярные места ──────────────────────────────────────────────
+
+
+async def on_popular_place(
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Обработчик выбора популярного места."""
+    cq = update.callback_query
+    await cq.answer()
+
+    try:
+        idx = int(cq.data.split(":")[1])
+    except (IndexError, ValueError):
+        return
+
+    if idx < 0 or idx >= len(POPULAR_PLACES):
+        return
+
+    place = POPULAR_PLACES[idx]
+    lat = float(place["lat"])
+    lon = float(place["lon"])
+    label = place["label"]
+
+    # ── Rate limit ───────────────────────────────────────────────────────
+    if not check_rate_limit(_uid(update)):
+        await cq.message.reply_text(RATE_LIMIT_MSG)
+        return
+
+    q = SearchQuery(
+        lat=lat,
+        lon=lon,
+        radius=DEFAULT_RADIUS,
+        offset=0,
+    )
+    context.user_data["query"] = q
+
+    await cq.message.reply_text(
+        f"{label}\n"
+        f"Ищу в радиусе {DEFAULT_RADIUS} м от точки {lat:.6f}, {lon:.6f}…"
+    )
+    await _send_batch(update, context)
 
 
 # ─── /search (точка входа) ───────────────────────────────────────────────────
@@ -135,17 +359,20 @@ async def start_from_location(
 
 
 async def coords_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Вход по «голой» строке с координатами — сразу поиск с DEFAULT_RADIUS."""
+    """Вход по «голой» строке с координатами или текстовому поиску."""
     text = sanitize_text(update.message.text)
-    if not COORDS_LINE.match(text):
-        return ConversationHandler.END
-    coords = parse_coordinates(text)
-    if not coords:
-        return ConversationHandler.END
-    lat, lon = coords
-    return await _start_search(
-        update, context, lat, lon, DEFAULT_RADIUS, None, None,
-    )
+
+    # ── Координаты — классический путь ────────────────────────────────────
+    if COORDS_LINE.match(text):
+        coords = parse_coordinates(text)
+        if coords:
+            lat, lon = coords
+            return await _start_search(
+                update, context, lat, lon, DEFAULT_RADIUS, None, None,
+            )
+
+    # ── AI-поиск по тексту ────────────────────────────────────────────────
+    return await _try_text_search(update, context, text)
 
 
 async def ask_radius(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -176,6 +403,120 @@ async def ask_years(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return await _start_search(
         update, context, lat, lon, radius, year_from, year_to,
     )
+
+
+# ─── AI-поиск по тексту ──────────────────────────────────────────────────────
+
+
+async def _try_text_search(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+) -> int:
+    """Пытается распознать текстовый запрос через AI и геокодер.
+
+    Если AI выключен или текст не распознан — молча завершает.
+    """
+    intent = await parse_search_intent(text, user_id=_uid(update))
+    if intent is None:
+        return ConversationHandler.END
+
+    await update.message.reply_text(f"🔍 Ищу место: {intent.place}…")
+
+    candidates = await geocode(intent.place)
+    if not candidates:
+        await update.message.reply_text(
+            f"Не удалось найти место «{intent.place}» на карте. "
+            "Попробуй указать координаты или уточнить название."
+        )
+        return ConversationHandler.END
+
+    radius = clamp_radius(intent.radius or DEFAULT_RADIUS)
+
+    if len(candidates) == 1:
+        # Единственный кандидат — сразу ищем
+        c = candidates[0]
+        return await _start_search(
+            update, context, c.lat, c.lon, radius,
+            intent.year_from, intent.year_to,
+        )
+
+    # Несколько кандидатов — предлагаем выбрать
+    context.user_data["geo_candidates"] = [
+        {"lat": c.lat, "lon": c.lon, "name": c.short_name}
+        for c in candidates
+    ]
+    context.user_data["geo_intent"] = {
+        "year_from": intent.year_from,
+        "year_to": intent.year_to,
+        "radius": radius,
+    }
+
+    buttons = [
+        [InlineKeyboardButton(
+            f"📍 {c.short_name}",
+            callback_data=f"geochoice:{i}",
+        )]
+        for i, c in enumerate(candidates)
+    ]
+    buttons.append([InlineKeyboardButton("🛑 Отмена", callback_data="stop")])
+
+    await update.message.reply_text(
+        f"Найдено несколько мест «{intent.place}». Выбери нужное:",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return ConversationHandler.END
+
+
+async def on_geo_choice(
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Обработчик выбора кандидата геокодера."""
+    cq = update.callback_query
+    await cq.answer()
+
+    try:
+        idx = int(cq.data.split(":")[1])
+    except (IndexError, ValueError):
+        return
+
+    candidates = context.user_data.get("geo_candidates") or []
+    intent_data = context.user_data.get("geo_intent") or {}
+
+    if idx < 0 or idx >= len(candidates):
+        await cq.message.reply_text("Результат устарел. Попробуй новый поиск.")
+        return
+
+    c = candidates[idx]
+    radius = clamp_radius(intent_data.get("radius") or DEFAULT_RADIUS)
+    year_from = intent_data.get("year_from")
+    year_to = intent_data.get("year_to")
+
+    # Убираем временные данные
+    context.user_data.pop("geo_candidates", None)
+    context.user_data.pop("geo_intent", None)
+
+    # ── Rate limit ───────────────────────────────────────────────────────
+    if not check_rate_limit(_uid(update)):
+        await cq.message.reply_text(RATE_LIMIT_MSG)
+        return
+
+    q = SearchQuery(
+        lat=float(c["lat"]),
+        lon=float(c["lon"]),
+        radius=radius,
+        offset=0,
+        year_from=year_from,
+        year_to=year_to,
+    )
+    context.user_data["query"] = q
+
+    years_txt = format_years(q.year_from, q.year_to, style="search")
+    await cq.message.reply_text(
+        f"📍 {c['name']}\n"
+        f"Ищу в радиусе {q.radius} м от точки {q.lat:.6f}, {q.lon:.6f}{years_txt}…"
+    )
+    await _send_batch(update, context)
 
 
 # ─── Запуск поиска ───────────────────────────────────────────────────────────
@@ -312,23 +653,41 @@ async def _send_batch(
         await reply("Произошла ошибка при отправке фотографий. Попробуйте позже.")
         return
 
+    # ── AI-резюме батча (опционально) ───────────────────────────────────
+    summary = await generate_batch_summary(
+        q.lat, q.lon, q.radius, items,
+        user_id=_uid(update_or_query),
+    )
+
     # ── Кнопки навигации ─────────────────────────────────────────────────
-    buttons: list[InlineKeyboardButton] = []
+    page = q.offset // BATCH_SIZE + 1
+    nav_row: list[InlineKeyboardButton] = []
     if q.offset > 0:
-        buttons.append(InlineKeyboardButton("⬅️ Назад", callback_data="prev"))
+        nav_row.append(InlineKeyboardButton("⬅️ Назад", callback_data="prev"))
+    nav_row.append(InlineKeyboardButton(f"📄 Стр. {page}", callback_data="noop"))
     if len(items) == BATCH_SIZE:
-        buttons.append(InlineKeyboardButton("➡️ Далее", callback_data="next"))
-    buttons.append(InlineKeyboardButton("🛑 Стоп", callback_data="stop"))
+        nav_row.append(InlineKeyboardButton("➡️ Далее", callback_data="next"))
+
+    action_row = [
+        InlineKeyboardButton("🔍 Новый поиск", callback_data="menu:search"),
+        InlineKeyboardButton("🛑 Стоп", callback_data="stop"),
+    ]
+
+    keyboard = InlineKeyboardMarkup([nav_row, action_row])
 
     years_info = format_years(q.year_from, q.year_to, style="info")
+    status_line = (
+        f"📷 <b>Страница {page}</b>\n"
+        f"📍 {q.lat:.5f}, {q.lon:.5f} · радиус {q.radius} м{years_info}\n"
+    )
+    if summary:
+        status_line += f"\n💡 <i>{summary}</i>\n"
+
     await context.bot.send_message(
         chat_id=chat.id,
-        text=(
-            f"Стр. {q.offset // BATCH_SIZE + 1}. "
-            f"Точка: {q.lat:.5f}, {q.lon:.5f}; радиус: {q.radius} м{years_info}.\n"
-            "Нажимай «Далее»/«Назад», или /search для нового поиска."
-        ),
-        reply_markup=InlineKeyboardMarkup([buttons]),
+        text=status_line,
+        reply_markup=keyboard,
+        parse_mode="HTML",
         disable_web_page_preview=True,
     )
 
@@ -337,7 +696,7 @@ async def _send_batch(
 
 
 async def _suggest_expand(
-    reply,
+    reply: Callable[..., Coroutine[Any, Any, Any]],
     chat_id: int,
     context: ContextTypes.DEFAULT_TYPE,
     q: SearchQuery,
@@ -346,23 +705,37 @@ async def _suggest_expand(
     radii = suggest_radii(q.radius)
 
     if not radii:
-        await reply("Ничего не найдено в максимальном радиусе. Попробуй другую точку.")
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="menu:main")],
+        ])
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "😔 Ничего не найдено в максимальном радиусе.\n"
+                "Попробуй другую точку или другой период."
+            ),
+            reply_markup=keyboard,
+        )
         return
 
-    buttons = [
-        InlineKeyboardButton(f"🔍 {r} м", callback_data=f"expand:{r}")
+    expand_buttons = [
+        InlineKeyboardButton(f"📏 {r} м", callback_data=f"expand:{r}")
         for r in radii
     ]
-    buttons.append(InlineKeyboardButton("🛑 Отмена", callback_data="stop"))
+    bottom_row = [
+        InlineKeyboardButton("🔍 Новый поиск", callback_data="menu:search"),
+        InlineKeyboardButton("🛑 Отмена", callback_data="stop"),
+    ]
 
     years_txt = format_years(q.year_from, q.year_to, style="search")
     await context.bot.send_message(
         chat_id=chat_id,
         text=(
-            f"В радиусе {q.radius} м{years_txt} ничего не нашлось.\n"
-            "Попробовать увеличить радиус поиска?"
+            f"🔎 В радиусе {q.radius} м{years_txt} ничего не нашлось.\n"
+            "\n"
+            "Попробовать увеличить радиус?"
         ),
-        reply_markup=InlineKeyboardMarkup([buttons]),
+        reply_markup=InlineKeyboardMarkup([expand_buttons, bottom_row]),
     )
 
 
@@ -404,10 +777,13 @@ async def on_expand(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_nav(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Обработчик кнопок «Далее» / «Назад» / «Стоп»."""
+    """Обработчик кнопок «Далее» / «Назад» / «Стоп» / «noop»."""
     cq = update.callback_query
     await cq.answer()
     action = cq.data
+
+    if action == "noop":
+        return  # кнопка-индикатор, ничего не делаем
 
     q: SearchQuery | None = context.user_data.get("query")
     if not q:
@@ -416,7 +792,13 @@ async def on_nav(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if action == "stop":
         context.user_data.pop("query", None)
-        await cq.message.reply_text("Остановлено. Готов к новому поиску: /search")
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="menu:main")],
+        ])
+        await cq.message.reply_text(
+            "✅ Поиск остановлен.",
+            reply_markup=keyboard,
+        )
         return
 
     # ── Rate limit (только для next/prev — они обращаются к API) ─────────
@@ -439,4 +821,10 @@ async def on_nav(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Команда ``/stop`` — прекращает текущий поиск."""
     context.user_data.pop("query", None)
-    await update.message.reply_text("Остановлено. Запусти /search для нового поиска.")
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="menu:main")],
+    ])
+    await update.message.reply_text(
+        "✅ Поиск остановлен.",
+        reply_markup=keyboard,
+    )

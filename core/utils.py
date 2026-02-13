@@ -7,6 +7,8 @@ import re
 from core.config import EXPAND_RADIUS_PRESETS, MAX_RADIUS
 
 # ── Регулярные выражения ─────────────────────────────────────────────────────
+EARTH_RADIUS_M = 6_371_000.0  # средний радиус Земли в метрах
+
 _float_re = re.compile(r"[-+]?\d{1,3}(?:[.,]\d+)?")
 COORDS_LINE = re.compile(
     r"^\s*-?\d{1,2}(?:[.,]\d+)?\s*,?\s*-?\d{1,3}(?:[.,]\d+)?\s*$"
@@ -37,13 +39,12 @@ def clamp_radius(r: int) -> int:
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Расстояние между двумя точками (в метрах) по формуле гаверсинусов."""
-    R = 6_371_000.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    return R * c
+    return EARTH_RADIUS_M * c
 
 
 def short(s: str, n: int = 80) -> str:

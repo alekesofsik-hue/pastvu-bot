@@ -12,6 +12,7 @@
   - Пошаговый диалог
   - Геопозиция (пин на карте)
   - Текст с координатами
+- **AI-поиск по тексту** — напишите название места («Красная площадь 1960»), бот сам найдёт координаты и запустит поиск
 - Показ фотографий с информацией (год, расстояние, автор, направление съёмки)
 - Навигация по результатам поиска (вперёд / назад)
 - Работает одновременно в Telegram и ВКонтакте
@@ -59,8 +60,8 @@ cp .env.example .env
 # Размер батча (по умолчанию 7)
 BATCH_SIZE=7
 
-# Максимальный радиус поиска в метрах (по умолчанию 1000)
-MAX_RADIUS=1000
+# Максимальный радиус поиска в метрах (по умолчанию 10000)
+MAX_RADIUS=10000
 
 # Таймаут API запросов в секундах (по умолчанию 15)
 API_TIMEOUT=15
@@ -164,6 +165,15 @@ LOG_LEVEL=INFO
 | `RATE_LIMIT_REQUESTS` | Макс. запросов на пользователя за окно (0 — без лимита) | Нет | 10 |
 | `RATE_LIMIT_WINDOW` | Окно rate limit в секундах | Нет | 60 |
 | `LOG_LEVEL` | Уровень логирования | Нет | INFO |
+| `AI_ENABLED` | Включить AI-функции (0/1) | Нет | 0 |
+| `OPENAI_API_KEY` | API-ключ OpenAI | При AI_ENABLED=1 | — |
+| `OPENAI_MODEL` | Модель OpenAI | Нет | gpt-4o-mini |
+| `AI_TIMEOUT` | Таймаут AI-запроса (секунды) | Нет | 30 |
+| `AI_RATE_LIMIT_REQUESTS` | Макс. AI-запросов на пользователя за окно | Нет | 5 |
+| `AI_RATE_LIMIT_WINDOW` | Окно AI rate limit (секунды) | Нет | 60 |
+| `AI_CACHE_SIZE` | Размер LRU-кэша AI-ответов (0 = без кэша) | Нет | 128 |
+| `AI_BATCH_SUMMARY` | AI-резюме батча фотографий (0/1) | Нет | 1 |
+| `AI_TEXT_SEARCH` | AI-поиск по тексту: «Красная площадь 1960» (0/1) | Нет | 1 |
 
 ### Защита от злоупотреблений
 
@@ -228,8 +238,11 @@ pastvu-bot/
 │   ├── __init__.py
 │   ├── config.py                 # Общая конфигурация, логирование
 │   ├── api.py                    # Клиент PastVu API
+│   ├── models.py                 # Модели данных (SearchQuery)
+│   ├── rate_limit.py             # Rate limiting и валидация ввода
 │   ├── utils.py                  # Утилиты парсинга и форматирования
-│   └── models.py                 # Модели данных (SearchQuery)
+│   ├── ai.py                     # AI-слой (OpenAI): клиент, кэш, rate limit
+│   └── geocoder.py               # Геокодер (OSM Nominatim): текст → координаты
 ├── telegram_bot/                 # Telegram-адаптер
 │   ├── __init__.py               # Сборка приложения, main()
 │   ├── config.py                 # Токен, состояния диалога
@@ -241,10 +254,15 @@ pastvu-bot/
 │   └── upload.py                 # Загрузка фотографий в VK
 ├── tests/
 │   ├── __init__.py
-│   └── test_utils.py             # Unit-тесты утилит
+│   ├── test_rate_limit.py        # Тесты rate limiting и валидации
+│   ├── test_utils.py             # Тесты утилит парсинга
+│   ├── test_ai.py                # Тесты AI-модуля
+│   └── test_geocoder.py          # Тесты геокодера
+├── assets/
+│   └── pastvu-vk-avatar.png      # Аватар VK-бота
 ├── pastvu_telegram_bot.py        # Точка входа (Telegram)
 ├── pastvu_vk_bot.py              # Точка входа (VK)
-├── pyproject.toml                # Метаданные и конфигурация pytest
+├── pyproject.toml                # Метаданные, pytest и Ruff
 ├── requirements.txt              # Зависимости
 ├── .env.example                  # Шаблон конфигурации
 ├── .env                          # Конфигурация (не коммитится)
@@ -254,8 +272,12 @@ pastvu-bot/
 ├── systemd/
 │   ├── pastvu-bot.service        # Systemd: Telegram-бот
 │   └── pastvu-vk-bot.service     # Systemd: VK-бот
+├── docs/
+│   └── AI_ROADMAP.md             # План внедрения AI (приоритеты и чеклист)
 └── README.md                     # Документация
 ```
+
+План внедрения AI с приоритетами и чекбоксами для контроля: [docs/AI_ROADMAP.md](docs/AI_ROADMAP.md).
 
 ### Архитектура
 
@@ -283,6 +305,7 @@ python -m pytest tests/ -v
 ## Технические детали
 
 - **Общее ядро**: `aiohttp` (асинхронный HTTP), PastVu API v2
+- **AI**: `openai` (опционально, `AI_ENABLED`; резюме батча — `AI_BATCH_SUMMARY`; поиск по тексту — `AI_TEXT_SEARCH`)
 - **Telegram**: `python-telegram-bot` v20.7
 - **VK**: `vkbottle` v4.6
 - **Логирование**: стандартный модуль `logging`

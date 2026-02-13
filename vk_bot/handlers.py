@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 
 import aiohttp
 from vkbottle import (
@@ -15,8 +16,7 @@ from vkbottle import (
 )
 from vkbottle.bot import BotLabeler, Message
 
-from vk_bot.upload import upload_photos
-
+from core.ai import generate_batch_summary, is_available, parse_search_intent
 from core.api import pastvu_nearest
 from core.config import (
     BATCH_SIZE,
@@ -24,8 +24,11 @@ from core.config import (
     MAX_RADIUS,
     PASTVU_BASE_IMAGE,
     PASTVU_PAGE,
+    POPULAR_PLACES,
+    RATE_LIMIT_MSG,
     logger,
 )
+from core.geocoder import geocode
 from core.models import SearchQuery
 from core.rate_limit import check_rate_limit, safe_int, sanitize_text
 from core.utils import (
@@ -39,6 +42,7 @@ from core.utils import (
     short,
     suggest_radii,
 )
+from vk_bot.upload import upload_photos
 
 # ── Labeler (регистрация обработчиков) ───────────────────────────────────────
 
@@ -52,12 +56,10 @@ _api: API | None = None
 
 _user_data: dict[int, dict] = {}
 
-# Состояния пошагового диалога
+# ── Состояния пошагового диалога ─────────────────────────────────────────────
 STATE_ASK_COORDS = "ask_coords"
 STATE_ASK_RADIUS = "ask_radius"
 STATE_ASK_YEARS = "ask_years"
-
-RATE_LIMIT_MSG = "Слишком много запросов. Подождите минуту и попробуйте снова."
 
 
 def init(api: API) -> None:
@@ -76,26 +78,39 @@ def _clear_data(peer_id: int) -> None:
     _user_data.pop(peer_id, None)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Клавиатуры
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Клавиатуры ───────────────────────────────────────────────────────────────
 
 
 def _main_keyboard() -> str:
     """Постоянная клавиатура с основными действиями."""
     kb = Keyboard(one_time=False, inline=False)
     kb.add(Text("🔍 Поиск"), color=KeyboardButtonColor.PRIMARY)
+    kb.add(Text("📍 Популярные места"), color=KeyboardButtonColor.SECONDARY)
+    kb.row()
     kb.add(Text("❓ Помощь"), color=KeyboardButtonColor.SECONDARY)
+    kb.add(Text("ℹ️ О боте"), color=KeyboardButtonColor.SECONDARY)
     return kb.get_json()
 
 
-def _nav_keyboard(has_prev: bool, has_next: bool) -> str:
+def _popular_keyboard() -> str:
+    """Inline-клавиатура популярных мест."""
+    kb = Keyboard(inline=True)
+    for i, p in enumerate(POPULAR_PLACES):
+        if i > 0:
+            kb.row()
+        kb.add(Callback(p["label"], payload={"cmd": "place", "idx": i}))
+    return kb.get_json()
+
+
+def _nav_keyboard(has_prev: bool, has_next: bool, page: int = 1) -> str:
     """Inline-клавиатура навигации по результатам."""
     kb = Keyboard(inline=True)
     if has_prev:
         kb.add(Callback("⬅️ Назад", payload={"cmd": "prev"}))
     if has_next:
         kb.add(Callback("➡️ Далее", payload={"cmd": "next"}))
+    kb.row()
+    kb.add(Callback("🔍 Новый поиск", payload={"cmd": "newsearch"}))
     kb.add(
         Callback("🛑 Стоп", payload={"cmd": "stop"}),
         color=KeyboardButtonColor.NEGATIVE,
@@ -118,35 +133,87 @@ def _expand_keyboard(radii: list[int]) -> str:
     return kb.get_json()
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Обработчик: /start (помощь)
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Обработчик: /start (приветствие) ──────────────────────────────────────────
 
-
-@labeler.message(
-    text=["/start", "начать", "Начать", "/help", "помощь", "❓ Помощь", "❓ помощь"],
+_VK_WELCOME = (
+    "🏛 PastVu Bot — машина времени в твоём телефоне\n"
+    "\n"
+    "Найди, как выглядело любое место десятки и сотни лет назад.\n"
+    "Я ищу исторические фотографии на PastVu (pastvu.com) "
+    "и показываю их прямо в чате.\n"
+    "\n"
+    "👇 Выбери действие внизу или напиши название места!"
 )
+
+_VK_HELP = (
+    "📖 Как пользоваться\n"
+    "\n"
+    "Способ 1 — Команда:\n"
+    "  /search 55.05944 82.91250\n"
+    "  /search 55.05944 82.91250 1000\n"
+    "  /search 55.05944 82.91250 1000 1950-1980\n"
+    "\n"
+    "Способ 2 — Координаты текстом:\n"
+    "  Просто отправь: 55.05944 82.91250\n"
+    "\n"
+    "Способ 3 — Геопозиция:\n"
+    f"  Прикрепи геопозицию — найду фото в радиусе {DEFAULT_RADIUS} м\n"
+    "\n"
+    "Способ 4 — Название места (AI):\n"
+    "  Напиши, например:\n"
+    "  Красная площадь Москва 1950-1960\n"
+    "  Невский проспект, Петербург\n"
+    "\n"
+    "Навигация:\n"
+    "  ➡️ Далее / ⬅️ Назад — листай страницы\n"
+    "  🔍 Увеличить радиус — если мало результатов\n"
+    "\n"
+    "Команды:\n"
+    '  "🔍 Поиск" — пошаговый поиск\n'
+    "  /stop — остановить текущий поиск\n"
+    '  "❓ Помощь" — эта справка'
+)
+
+
+@labeler.message(text=["/start", "начать", "Начать"])
 async def start_handler(message: Message):
-    """Справка по боту."""
+    """Приветствие с главным меню."""
+    await message.answer(_VK_WELCOME, keyboard=_main_keyboard())
+
+
+@labeler.message(text=["/help", "помощь", "❓ Помощь", "❓ помощь"])
+async def help_handler(message: Message):
+    """Подробная справка."""
+    await message.answer(_VK_HELP, keyboard=_main_keyboard())
+
+
+@labeler.message(text=["📍 Популярные места", "📍 популярные места"])
+async def popular_handler(message: Message):
+    """Показывает inline-кнопки популярных мест."""
+    await message.answer(
+        "📍 Популярные места\n\nВыбери место — я покажу исторические фотографии:",
+        keyboard=_popular_keyboard(),
+    )
+
+
+@labeler.message(text=["ℹ️ О боте", "ℹ️ о боте", "о боте"])
+async def about_handler(message: Message):
+    """Информация о боте."""
+    ai_status = "✅ включён" if is_available() else "⛔ выключен"
     text = (
-        "Привет! Я нахожу исторические фото с PastVu вокруг заданной точки.\n\n"
-        "Как пользоваться:\n"
-        "• /search <lat> <lon> [radius_м] [годы]\n"
-        f"    /search 55.05944 82.91250  (радиус {DEFAULT_RADIUS} м)\n"
-        "    /search 55.05944 82.91250 1000\n"
-        "    /search 55.05944 82.91250 1000 1950-1980\n"
-        f"• Просто пришли координаты (55.05942 82.912506) — сразу ищу в радиусе {DEFAULT_RADIUS} м.\n"
-        f"• Пришли геопозицию — сразу ищу в радиусе {DEFAULT_RADIUS} м.\n"
-        '• Нажми "🔍 Поиск" — пошаговый режим (с выбором радиуса и годов).\n'
-        "• /stop — остановить текущий поиск.\n"
-        "\nЕсли ничего не нашлось — предложу увеличить радиус."
+        "ℹ️ О боте\n"
+        "\n"
+        "Бот ищет исторические фотографии на PastVu (pastvu.com) — "
+        "крупнейшем архиве ретро-снимков городов мира.\n"
+        "\n"
+        f"📷 Размер страницы: {BATCH_SIZE} фото\n"
+        f"📏 Радиус по умолчанию: {DEFAULT_RADIUS} м\n"
+        f"🤖 AI-функции: {ai_status}\n"
     )
     await message.answer(text, keyboard=_main_keyboard())
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Обработчик: /search (поиск)
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Обработчик: /search (поиск) ──────────────────────────────────────────────
 
 
 @labeler.message(
@@ -202,9 +269,7 @@ async def _begin_dialog(message: Message) -> None:
     )
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Обработчик: /stop
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Обработчик: /stop ────────────────────────────────────────────────────────
 
 
 @labeler.message(text=["/stop", "стоп", "Стоп", "отмена", "Отмена"])
@@ -217,9 +282,7 @@ async def stop_handler(message: Message):
     )
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Обработчик-«сетка»: все остальные сообщения (диалог + координаты + гео)
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Обработчик: все остальные сообщения (диалог + координаты + гео) ────────
 
 
 @labeler.message()
@@ -285,12 +348,11 @@ async def fallback_handler(message: Message):
             await _start_search(message, lat, lon, DEFAULT_RADIUS, None, None)
             return
 
-    # Неизвестный ввод — не отвечаем
+    # ── AI-поиск по тексту ────────────────────────────────────────────────
+    await _try_text_search(message, text)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Callback-кнопки (inline-клавиатура)
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Callback-кнопки (inline-клавиатура) ──────────────────────────────────────
 
 
 @labeler.raw_event(
@@ -326,10 +388,59 @@ async def callback_handler(event: GroupTypes.MessageEvent):
         _clear_data(peer_id)
         await _api.messages.send(
             peer_id=peer_id,
-            message="Остановлено. Готов к новому поиску: /search",
+            message="✅ Поиск остановлен.",
             keyboard=_main_keyboard(),
             random_id=0,
         )
+        return
+
+    # ── Новый поиск (из навигации) ────────────────────────────────────
+    if cmd == "newsearch":
+        _clear_data(peer_id)
+        data_new = _get_data(peer_id)
+        data_new["state"] = STATE_ASK_COORDS
+        await _api.messages.send(
+            peer_id=peer_id,
+            message=(
+                "📌 Отправь координаты или название места:\n"
+                "\n"
+                "• Координаты: 55.05944 82.91250\n"
+                "• Название: Красная площадь Москва\n"
+                "• Или прикрепи геопозицию"
+            ),
+            random_id=0,
+        )
+        return
+
+    # ── Популярное место ──────────────────────────────────────────────
+    if cmd == "place":
+        idx = payload.get("idx")
+        if idx is None or idx < 0 or idx >= len(POPULAR_PLACES):
+            return
+        place = POPULAR_PLACES[idx]
+        lat = float(place["lat"])
+        lon = float(place["lon"])
+        label = place["label"]
+
+        if not check_rate_limit(user_id):
+            await _api.messages.send(
+                peer_id=peer_id, message=RATE_LIMIT_MSG, random_id=0,
+            )
+            return
+
+        q_new = SearchQuery(lat=lat, lon=lon, radius=DEFAULT_RADIUS, offset=0)
+        data["query"] = _query_to_dict(q_new)
+        data.pop("state", None)
+
+        await _api.messages.send(
+            peer_id=peer_id,
+            message=(
+                f"{label}\n"
+                f"Ищу в радиусе {DEFAULT_RADIUS} м от точки {lat:.6f}, {lon:.6f}…"
+            ),
+            random_id=0,
+        )
+        await _send_batch(peer_id, data)
         return
 
     # ── Rate limit (навигация обращается к API) ────────────────────────
@@ -339,6 +450,54 @@ async def callback_handler(event: GroupTypes.MessageEvent):
             message=RATE_LIMIT_MSG,
             random_id=0,
         )
+        return
+
+    # ── Выбор кандидата геокодера ────────────────────────────────────────
+    if cmd == "geochoice":
+        idx = payload.get("idx")
+        if idx is None:
+            return
+        candidates = data.get("geo_candidates") or []
+        intent_data = data.get("geo_intent") or {}
+        if idx < 0 or idx >= len(candidates):
+            await _api.messages.send(
+                peer_id=peer_id,
+                message="Результат устарел. Попробуй новый поиск.",
+                keyboard=_main_keyboard(),
+                random_id=0,
+            )
+            return
+
+        c = candidates[idx]
+        radius = clamp_radius(intent_data.get("radius") or DEFAULT_RADIUS)
+        year_from = intent_data.get("year_from")
+        year_to = intent_data.get("year_to")
+
+        # Убираем временные данные
+        data.pop("geo_candidates", None)
+        data.pop("geo_intent", None)
+
+        q_new = SearchQuery(
+            lat=float(c["lat"]),
+            lon=float(c["lon"]),
+            radius=radius,
+            offset=0,
+            year_from=year_from,
+            year_to=year_to,
+        )
+        data["query"] = _query_to_dict(q_new)
+
+        years_txt = format_years(year_from, year_to, style="search")
+        await _api.messages.send(
+            peer_id=peer_id,
+            message=(
+                f"📍 {c['name']}\n"
+                f"Ищу в радиусе {radius} м от точки "
+                f"{q_new.lat:.6f}, {q_new.lon:.6f}{years_txt}…"
+            ),
+            random_id=0,
+        )
+        await _send_batch(peer_id, data)
         return
 
     # ── Навигация / расширение — нужен активный поиск ────────────────────
@@ -362,7 +521,10 @@ async def callback_handler(event: GroupTypes.MessageEvent):
         new_radius = payload.get("radius")
         if new_radius is None:
             return
-        q.radius = clamp_radius(int(new_radius))
+        try:
+            q.radius = clamp_radius(int(new_radius))
+        except (TypeError, ValueError):
+            return
         q.offset = 0
         years_txt = format_years(q.year_from, q.year_to, style="search")
         await _api.messages.send(
@@ -377,9 +539,71 @@ async def callback_handler(event: GroupTypes.MessageEvent):
     await _send_batch(peer_id, data)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Запуск поиска
-# ═════════════════════════════════════════════════════════════════════════════
+# ── AI-поиск по тексту ────────────────────────────────────────────────────────
+
+
+def _geo_choice_keyboard(candidates: list, intent_place: str) -> str:
+    """Inline-клавиатура для выбора кандидата геокодера."""
+    kb = Keyboard(inline=True)
+    for i, c in enumerate(candidates):
+        if i > 0:
+            kb.row()
+        kb.add(Callback(f"📍 {c.short_name}", payload={"cmd": "geochoice", "idx": i}))
+    kb.row()
+    kb.add(
+        Callback("🛑 Отмена", payload={"cmd": "stop"}),
+        color=KeyboardButtonColor.NEGATIVE,
+    )
+    return kb.get_json()
+
+
+async def _try_text_search(message: Message, text: str) -> None:
+    """Пытается распознать текстовый запрос через AI и геокодер."""
+    intent = await parse_search_intent(text, user_id=message.from_id)
+    if intent is None:
+        return  # AI выключен или текст не распознан — молчим
+
+    await message.answer(f"🔍 Ищу место: {intent.place}…")
+
+    candidates = await geocode(intent.place)
+    if not candidates:
+        await message.answer(
+            f"Не удалось найти место «{intent.place}» на карте. "
+            "Попробуй указать координаты или уточнить название."
+        )
+        return
+
+    radius = clamp_radius(intent.radius or DEFAULT_RADIUS)
+
+    if len(candidates) == 1:
+        c = candidates[0]
+        await _start_search(
+            message, c.lat, c.lon, radius,
+            intent.year_from, intent.year_to,
+        )
+        return
+
+    # Несколько кандидатов — предлагаем выбрать
+    data = _get_data(message.peer_id)
+    data["geo_candidates"] = [
+        {"lat": c.lat, "lon": c.lon, "name": c.short_name}
+        for c in candidates
+    ]
+    data["geo_intent"] = {
+        "year_from": intent.year_from,
+        "year_to": intent.year_to,
+        "radius": radius,
+    }
+
+    await _api.messages.send(
+        peer_id=message.peer_id,
+        message=f"Найдено несколько мест «{intent.place}». Выбери нужное:",
+        keyboard=_geo_choice_keyboard(candidates, intent.place),
+        random_id=0,
+    )
+
+
+# ── Запуск поиска ────────────────────────────────────────────────────────────
 
 
 async def _start_search(
@@ -418,9 +642,7 @@ async def _start_search(
     await _send_batch(message.peer_id, data)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Вывод результатов
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Вывод результатов ────────────────────────────────────────────────────────
 
 
 async def _send_batch(peer_id: int, data: dict) -> None:
@@ -525,12 +747,22 @@ async def _send_batch(peer_id: int, data: dict) -> None:
     # ── Загружаем фотографии в VK ───────────────────────────────────────
     attachments = await upload_photos(_api, peer_id, image_urls)
 
+    # ── AI-резюме батча (опционально) ───────────────────────────────────
+    summary = await generate_batch_summary(
+        q.lat, q.lon, q.radius, items,
+        user_id=peer_id,
+    )
+
     # ── Формируем сообщение ──────────────────────────────────────────────
+    page = q.offset // BATCH_SIZE + 1
     years_info = format_years(q.year_from, q.year_to, style="info")
     header = (
-        f"📷 Стр. {q.offset // BATCH_SIZE + 1}. "
-        f"Точка: {q.lat:.5f}, {q.lon:.5f}; радиус: {q.radius} м{years_info}.\n\n"
+        f"📷 Страница {page}\n"
+        f"📍 {q.lat:.5f}, {q.lon:.5f} · радиус {q.radius} м{years_info}\n"
     )
+    if summary:
+        header += f"\n💡 {summary}\n"
+    header += "\n"
     text = header + "\n\n".join(descriptions)
 
     has_prev = q.offset > 0
@@ -541,7 +773,7 @@ async def _send_batch(peer_id: int, data: dict) -> None:
             peer_id=peer_id,
             message=text,
             attachment=",".join(attachments) if attachments else None,
-            keyboard=_nav_keyboard(has_prev, has_next),
+            keyboard=_nav_keyboard(has_prev, has_next, page),
             dont_parse_links=True,
             random_id=0,
         )
@@ -554,9 +786,7 @@ async def _send_batch(peer_id: int, data: dict) -> None:
         )
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Предложение увеличить радиус
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Предложение увеличить радиус ──────────────────────────────────────────────
 
 
 async def _suggest_expand(peer_id: int, q: SearchQuery) -> None:
@@ -566,7 +796,10 @@ async def _suggest_expand(peer_id: int, q: SearchQuery) -> None:
     if not radii:
         await _api.messages.send(
             peer_id=peer_id,
-            message="Ничего не найдено в максимальном радиусе. Попробуй другую точку.",
+            message=(
+                "😔 Ничего не найдено в максимальном радиусе.\n"
+                "Попробуй другую точку или другой период."
+            ),
             keyboard=_main_keyboard(),
             random_id=0,
         )
@@ -576,26 +809,18 @@ async def _suggest_expand(peer_id: int, q: SearchQuery) -> None:
     await _api.messages.send(
         peer_id=peer_id,
         message=(
-            f"В радиусе {q.radius} м{years_txt} ничего не нашлось.\n"
-            "Попробовать увеличить радиус поиска?"
+            f"🔎 В радиусе {q.radius} м{years_txt} ничего не нашлось.\n"
+            "\n"
+            "Попробовать увеличить радиус?"
         ),
         keyboard=_expand_keyboard(radii),
         random_id=0,
     )
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  Утилиты
-# ═════════════════════════════════════════════════════════════════════════════
+# ── Утилиты ──────────────────────────────────────────────────────────────────
 
 
 def _query_to_dict(q: SearchQuery) -> dict:
     """Сериализует ``SearchQuery`` в простой dict для хранения."""
-    return {
-        "lat": q.lat,
-        "lon": q.lon,
-        "radius": q.radius,
-        "offset": q.offset,
-        "year_from": q.year_from,
-        "year_to": q.year_to,
-    }
+    return asdict(q)

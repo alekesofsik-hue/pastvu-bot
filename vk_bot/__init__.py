@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from vkbottle.bot import Bot
 
-from vk_bot.config import VK_BOT_TOKEN
-from vk_bot import handlers
 from core.config import logger
+from vk_bot import handlers
+from vk_bot.config import VK_BOT_TOKEN
 
 
 def main() -> None:

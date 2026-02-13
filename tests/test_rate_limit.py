@@ -1,9 +1,7 @@
 """Unit-тесты для модуля core/rate_limit."""
-import time
-
 import pytest
 
-from core.rate_limit import check_rate_limit, safe_int, sanitize_text, _requests
+from core.rate_limit import _requests, check_rate_limit, safe_int, sanitize_text
 
 
 @pytest.fixture(autouse=True)
@@ -14,9 +12,7 @@ def _clear_rate_limit_state():
     _requests.clear()
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  sanitize_text
-# ═════════════════════════════════════════════════════════════════════════════
+# ── sanitize_text ────────────────────────────────────────────────────────────
 
 
 class TestSanitizeText:
@@ -38,9 +34,7 @@ class TestSanitizeText:
         assert sanitize_text("") == ""
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  safe_int
-# ═════════════════════════════════════════════════════════════════════════════
+# ── safe_int ─────────────────────────────────────────────────────────────────
 
 
 class TestSafeInt:
@@ -71,9 +65,7 @@ class TestSafeInt:
         assert safe_int("123", max_digits=3) == 123
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-#  check_rate_limit
-# ═════════════════════════════════════════════════════════════════════════════
+# ── check_rate_limit ─────────────────────────────────────────────────────────
 
 
 class TestCheckRateLimit:

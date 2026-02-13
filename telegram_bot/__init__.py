@@ -13,15 +13,19 @@ from telegram.ext import (
     filters,
 )
 
-from telegram_bot.config import ASK_COORDS, ASK_RADIUS, ASK_YEARS, TELEGRAM_BOT_TOKEN
 from core.config import logger
+from telegram_bot.config import ASK_COORDS, ASK_RADIUS, ASK_YEARS, TELEGRAM_BOT_TOKEN
 from telegram_bot.handlers import (
     ask_coords,
     ask_radius,
     ask_years,
     coords_entry,
+    help_cmd,
     on_expand,
+    on_geo_choice,
+    on_menu,
     on_nav,
+    on_popular_place,
     search_cmd,
     start,
     start_from_location,
@@ -62,10 +66,16 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("stop", stop_cmd))
     app.add_handler(conv)
+
+    # ── Callback-обработчики (порядок важен: от частного к общему) ─────
+    app.add_handler(CallbackQueryHandler(on_menu, pattern=r"^menu:"))
+    app.add_handler(CallbackQueryHandler(on_popular_place, pattern=r"^place:\d+$"))
+    app.add_handler(CallbackQueryHandler(on_geo_choice, pattern=r"^geochoice:\d+$"))
     app.add_handler(CallbackQueryHandler(on_expand, pattern=r"^expand:\d+$"))
-    app.add_handler(CallbackQueryHandler(on_nav, pattern=r"^(next|prev|stop)$"))
+    app.add_handler(CallbackQueryHandler(on_nav, pattern=r"^(next|prev|stop|noop)$"))
 
     # ── Обработчик ошибок ────────────────────────────────────────────────
     async def error_handler(

@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING
 import aiohttp
 from aiohttp import ClientTimeout
 
-from core.config import logger
+from core.config import API_TIMEOUT, logger
 
 if TYPE_CHECKING:
     from vkbottle import API
 
 
 async def upload_photos(
-    api: "API",
+    api: API,
     peer_id: int,
     image_urls: list[str],
 ) -> list[str]:
@@ -36,7 +36,7 @@ async def upload_photos(
         logger.exception("Failed to get VK photo upload server")
         return []
 
-    timeout = ClientTimeout(total=15)
+    timeout = ClientTimeout(total=API_TIMEOUT)
     attachments: list[str] = []
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
